@@ -1,0 +1,29 @@
+name: Close Stale Issues
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close Stale Issues
+        uses: actions/stale@v11.0.0
+        with:
+          days-before-issue-stale: 28
+          days-before-issue-close: 28
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+          stale-issue-message: >
+            This issue was marked stale after 4 weeks with no activity.
+            It will close in 4 weeks if there is no further activity.
+            Leave a comment if you are still having an issue or if this shouldn't be closed!
+          close-issue-message: >
+            This issue has been closed after 8 weeks with no activity.
+            Leave a comment and I'll re-open if needed!
+          remove-stale-when-updated: true
