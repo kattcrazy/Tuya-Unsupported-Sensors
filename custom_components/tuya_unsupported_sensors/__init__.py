@@ -141,6 +141,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         raise ConfigEntryNotReady(str(err)) from err
     
     discovered_devices = {}
+    setup_issue_created = False
     try:
         devices_list = await api_client.discover_devices()
         for device in devices_list:
@@ -157,9 +158,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             region,
         )
         create_discovery_issue(hass, entry.entry_id, str(err), probe_result=probe_result)
+        setup_issue_created = True
     except TuyaAuthError as err:
         _LOGGER.warning("Could not fetch device info: %s", err)
         create_auth_issue(hass, entry.entry_id, str(err))
+        setup_issue_created = True
     
     hass.data[DOMAIN][entry.entry_id] = {
         "coordinator": coordinator,
@@ -171,7 +174,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     
     await _register_devices(hass, entry, discovered_devices)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
-    clear_runtime_issues(hass, entry.entry_id)
+    if not setup_issue_created:
+        clear_runtime_issues(hass, entry.entry_id)
     
     return True
 

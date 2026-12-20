@@ -17,7 +17,8 @@ from .exceptions import (
     TuyaSubscriptionExpiredError,
 )
 from .repairs import (
-    clear_runtime_issues,
+    clear_auth_issue,
+    clear_discovery_issue,
     create_auth_issue,
     create_discovery_issue,
     get_discovery_probe_result,
@@ -25,6 +26,23 @@ from .repairs import (
 from .tuya_api import TuyaAPIClient
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _is_token_error_message(error_str: str) -> bool:
+    """Return True if an error string looks like a Tuya token failure."""
+    lowered = error_str.lower()
+    return (
+        "after token refresh" in lowered
+        or "1010" in error_str
+        or "token invalid" in lowered
+        or "token is expired" in lowered
+        or "token status is invalid" in lowered
+    )
+
+
+def _is_auth_retry_failure(err: Exception) -> bool:
+    """Return True if a retry failure is still an auth/token problem."""
+    return isinstance(err, TuyaAuthError) or _is_token_error_message(str(err))
 
 
 class ExtraTuyaSensorsDataUpdateCoordinator(DataUpdateCoordinator):
@@ -78,12 +96,27 @@ class ExtraTuyaSensorsDataUpdateCoordinator(DataUpdateCoordinator):
         """
         data: Dict[str, Dict[str, Any]] = {}
         token_error_occurred = False
+        token_failed_devices: set[str] = set()
+        non_token_auth_seen = False
         auth_error_seen = False
         discovery_error_seen = False
         first_auth_error: Exception | None = None
         first_discovery_error: Exception | None = None
         now = datetime.now()
         max_stale_time = timedelta(seconds=self.update_interval_seconds)  # Allow 1x update interval for stale data
+
+        async def _cache_scales_if_needed(device_id: str) -> None:
+            """Fetch property scales once so converted values are not left unscaled."""
+            if device_id in self.client._property_scales:
+                return
+            try:
+                model_response = await self.client.get_device_model(device_id)
+                scales = self.client._extract_property_scales(model_response)
+                self.client._property_scales[device_id] = scales
+                _LOGGER.debug("Cached scales for device %s: %s", device_id, scales)
+            except Exception as scale_err:
+                _LOGGER.debug("Could not fetch scales for device %s: %s", device_id, scale_err)
+                # Continue without scales - values will be used as-is
         
         for device_id in self.device_ids:
             try:
@@ -91,41 +124,28 @@ class ExtraTuyaSensorsDataUpdateCoordinator(DataUpdateCoordinator):
                 data[device_id] = properties
                 self._last_successful_update[device_id] = now
                 _LOGGER.debug("Updated data for device %s: %s", device_id, properties)
-                
-                # Fetch and cache property scales if not already cached
-                # This ensures scales are available for value conversion
-                if device_id not in self.client._property_scales:
-                    try:
-                        model_response = await self.client.get_device_model(device_id)
-                        scales = self.client._extract_property_scales(model_response)
-                        self.client._property_scales[device_id] = scales
-                        _LOGGER.debug("Cached scales for device %s: %s", device_id, scales)
-                    except Exception as scale_err:
-                        _LOGGER.debug("Could not fetch scales for device %s: %s", device_id, scale_err)
-                        # Continue without scales - values will be used as-is
+                await _cache_scales_if_needed(device_id)
                         
             except TuyaAuthError as err:
                 auth_error_seen = True
                 if first_auth_error is None:
                     first_auth_error = err
                 error_str = str(err)
-                if "1010" in error_str or "token invalid" in error_str.lower():
+                if _is_token_error_message(error_str):
                     if not token_error_occurred:
-                        token_age = None
-                        if self.client._token_expires_at:
-                            token_age = (now - (self.client._token_expires_at - timedelta(seconds=7200))).total_seconds() / 3600
+                        token_age = self.client.token_age_hours()
 
                         _LOGGER.warning(
-                            "ERROR 1010 (Token Invalid) detected for device %s. "
-                            "REASON: Tuya API access tokens expire after ~2 hours. "
-                            "Token age: %s hours. "
-                            "ACTION: Clearing cached token and refreshing. "
-                            "Sensors may show 'unknown' state temporarily until token refresh completes.",
+                            "Tuya token still rejected for device %s after refresh. "
+                            "Token age: %s hours. Sensors may show 'unknown' until the next successful update.",
                             device_id,
-                            f"{token_age:.2f}" if token_age else "unknown"
+                            f"{token_age:.2f}" if token_age is not None else "unknown"
                         )
                         self.client._clear_token()
                         token_error_occurred = True
+                    token_failed_devices.add(device_id)
+                else:
+                    non_token_auth_seen = True
                 create_auth_issue(self.hass, self.entry_id, str(err))
                 if self.data is not None and device_id in self.data and device_id in self._last_successful_update:
                     time_since_update = now - self._last_successful_update[device_id]
@@ -164,24 +184,19 @@ class ExtraTuyaSensorsDataUpdateCoordinator(DataUpdateCoordinator):
             except ValueError as err:
                 error_str = str(err)
                 # Check if this is a token error (1010)
-                if "1010" in error_str or "token invalid" in error_str.lower():
+                if _is_token_error_message(error_str):
                     if not token_error_occurred:
-                        # Get token age for detailed logging
-                        token_age = None
-                        if self.client._token_expires_at:
-                            token_age = (now - (self.client._token_expires_at - timedelta(seconds=7200))).total_seconds() / 3600
-                        
+                        token_age = self.client.token_age_hours()
+
                         _LOGGER.warning(
-                            "ERROR 1010 (Token Invalid) detected for device %s. "
-                            "REASON: Tuya API access tokens expire after ~2 hours. "
-                            "Token age: %s hours. "
-                            "ACTION: Clearing cached token and refreshing. "
-                            "Sensors may show 'unknown' state temporarily until token refresh completes.",
+                            "Tuya token still rejected for device %s after refresh. "
+                            "Token age: %s hours. Sensors may show 'unknown' until the next successful update.",
                             device_id,
-                            f"{token_age:.2f}" if token_age else "unknown"
+                            f"{token_age:.2f}" if token_age is not None else "unknown"
                         )
                         self.client._clear_token()
                         token_error_occurred = True
+                    token_failed_devices.add(device_id)
                     # Check if we can keep previous data (not too stale)
                     if self.data is not None and device_id in self.data and device_id in self._last_successful_update:
                         time_since_update = now - self._last_successful_update[device_id]
@@ -281,20 +296,24 @@ class ExtraTuyaSensorsDataUpdateCoordinator(DataUpdateCoordinator):
             )
             retry_data: Dict[str, Dict[str, Any]] = {}
             retry_now = datetime.now()
+            retry_auth_failed = False
             for device_id in self.device_ids:
-                if device_id not in data or not data[device_id]:
+                if device_id in token_failed_devices:
                     try:
                         properties = await self.client.get_device_properties(device_id)
                         retry_data[device_id] = properties
                         self._last_successful_update[device_id] = retry_now
+                        await _cache_scales_if_needed(device_id)
                         _LOGGER.info(
                             "Device %s successfully updated after token refresh. "
                             "Sensors should now show current values instead of 'unknown'.",
                             device_id
                         )
                     except Exception as err:
+                        if _is_auth_retry_failure(err):
+                            retry_auth_failed = True
                         error_str = str(err)
-                        if "1010" in error_str or "token invalid" in error_str.lower():
+                        if _is_token_error_message(error_str):
                             _LOGGER.error(
                                 "Token refresh retry failed for device %s: Still getting 1010 error. "
                                 "REASON: Token refresh may have failed or new token is also invalid. "
@@ -329,8 +348,11 @@ class ExtraTuyaSensorsDataUpdateCoordinator(DataUpdateCoordinator):
                             )
                             retry_data[device_id] = {}
                 else:
-                    retry_data[device_id] = data[device_id]
+                    retry_data[device_id] = data.get(device_id, {})
             data = retry_data
+            if not retry_auth_failed and not non_token_auth_seen:
+                auth_error_seen = False
+                first_auth_error = None
         
         if not data:
             if first_auth_error is not None:
@@ -354,7 +376,9 @@ class ExtraTuyaSensorsDataUpdateCoordinator(DataUpdateCoordinator):
                 probe_result=probe_result,
             )
 
-        if not auth_error_seen and not discovery_error_seen:
-            clear_runtime_issues(self.hass, self.entry_id)
+        if not auth_error_seen:
+            clear_auth_issue(self.hass, self.entry_id)
+        if not discovery_error_seen:
+            clear_discovery_issue(self.hass, self.entry_id)
         
         return data

@@ -137,13 +137,23 @@ def create_discovery_issue(hass, entry_id: str, error: str = "", probe_result: s
     )
 
 
-def clear_runtime_issues(hass, entry_id: str) -> None:
-    """Clear known runtime issues for an entry."""
+def clear_auth_issue(hass, entry_id: str) -> None:
+    """Clear the auth runtime issue for an entry."""
     ir.async_delete_issue(hass, DOMAIN, _issue_id(ISSUE_ID_API_AUTH_FAILED, entry_id))
+
+
+def clear_discovery_issue(hass, entry_id: str) -> None:
+    """Clear the discovery runtime issue and probe cache for an entry."""
     ir.async_delete_issue(hass, DOMAIN, _issue_id(ISSUE_ID_DISCOVERY_FAILED, entry_id))
     cache: dict[str, dict[str, Any]] | None = hass.data.get(DOMAIN, {}).get(PROBE_CACHE_KEY)
     if cache and entry_id in cache:
         del cache[entry_id]
+
+
+def clear_runtime_issues(hass, entry_id: str) -> None:
+    """Clear known runtime issues for an entry."""
+    clear_auth_issue(hass, entry_id)
+    clear_discovery_issue(hass, entry_id)
 
 
 async def async_create_fix_flow(

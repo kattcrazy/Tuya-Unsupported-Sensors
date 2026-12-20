@@ -33,6 +33,14 @@ def test_classify_discovery_error_auth() -> None:
     assert isinstance(error, TuyaAuthError)
 
 
+def test_classify_discovery_error_expired_token_is_auth() -> None:
+    """Tuya 1010 'token is expired' must not look like a plan expiry."""
+    error = TuyaAPIClient._classify_discovery_error("token is expired", 1010)
+    assert isinstance(error, TuyaAuthError)
+    error = TuyaAPIClient._classify_discovery_error("token is expired", "1010")
+    assert isinstance(error, TuyaAuthError)
+
+
 def test_classify_discovery_error_fallback() -> None:
     """Unknown discovery errors map to generic discovery exception."""
     error = TuyaAPIClient._classify_discovery_error("unexpected discovery failure", "unknown")

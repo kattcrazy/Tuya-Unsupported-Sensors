@@ -265,7 +265,11 @@ def _resolve_sensor_unique_id(
 ) -> str:
     """Resolve unique_id with backward compatibility for upgraded users."""
     # First, try to reuse an existing entity unique_id already linked to this device.
-    device_entry = device_registry.async_get_device(identifiers={(DOMAIN, device_id)})
+    lookup = getattr(device_registry, "async_get_device_by_identifier", None)
+    if callable(lookup):
+        device_entry = lookup((DOMAIN, device_id), config_entry_id)
+    else:
+        device_entry = device_registry.async_get_device(identifiers={(DOMAIN, device_id)})
     if device_entry is not None:
         existing_entries = er.async_entries_for_device(
             entity_registry, device_entry.id, include_disabled_entities=True

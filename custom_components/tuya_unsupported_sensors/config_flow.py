@@ -3,12 +3,19 @@
 import logging
 from typing import Any, Dict, Optional
 
-import voluptuous as vol
+try:
+    import probatio as vol
+except ImportError:  # Home Assistant before 2026.9
+    import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
+
+try:
+    from homeassistant.config_entries import ConfigFlowResult as FlowResult
+except ImportError:  # Home Assistant before ConfigFlowResult
+    from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import config_validation as cv, device_registry as dr, entity_registry as er
 
 from .const import (
@@ -175,18 +182,9 @@ def _get_existing_tuya_device_ids(hass: HomeAssistant) -> set:
             if entry.disabled_by is None and not getattr(entry, 'pref_disable_new_entities', False):
                 enabled_entry_ids.add(entry.entry_id)
     
-    for device_entry in device_registry.devices.values():
+    for device_entry in _iter_device_entries(device_registry):
         # Only check devices that belong to enabled config entries
-        device_entry_ids = device_entry.config_entries
-        
-        # Check if any of the device's config entries are enabled Tuya integrations
-        has_enabled_tuya_entry = False
-        for entry_id in device_entry_ids:
-            if entry_id in enabled_entry_ids:
-                has_enabled_tuya_entry = True
-                break
-        
-        if not has_enabled_tuya_entry:
+        if not _device_belongs_to_enabled_entry(device_entry, enabled_entry_ids):
             continue
         
         # Check if device has any active entities (not unsupported)
@@ -219,6 +217,29 @@ def _get_existing_tuya_device_ids(hass: HomeAssistant) -> set:
                     existing_ids.add(str(device_id).lower())
     
     return existing_ids
+
+
+def _iter_device_entries(device_registry) -> list:
+    """Yield device entries across old dict registries and new collections."""
+    devices = device_registry.devices
+    entries = []
+    for item in devices:
+        if isinstance(item, str):
+            device_entry = device_registry.async_get(item)
+            if device_entry is not None:
+                entries.append(device_entry)
+        else:
+            entries.append(item)
+    return entries
+
+
+def _device_belongs_to_enabled_entry(device_entry, enabled_entry_ids: set) -> bool:
+    """Return True if the device belongs to an enabled Tuya config entry."""
+    config_entry_id = getattr(device_entry, "config_entry_id", None)
+    if config_entry_id is not None:
+        return config_entry_id in enabled_entry_ids
+    device_entry_ids = getattr(device_entry, "config_entries", ())
+    return any(entry_id in enabled_entry_ids for entry_id in device_entry_ids)
 
 
 def _get_entry_value(config_entry: config_entries.ConfigEntry, key: str, default: Any = None) -> Any:

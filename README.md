@@ -82,7 +82,7 @@ I will not be adding new devices or datapoints as I would like to encourage the 
 
 ### Error 1010 (Token Invalid)
 
-Tuya API access tokens expire after approximately 2 hours, and the integration automatically refreshes tokens when this happens. If the issue persists, verify your API credentials are correct and create an issue containing your logs.
+Tuya API access tokens expire after the lifetime Tuya returns (usually about 2 hours). The integration refreshes the token before expiry, and retries once if Tuya still rejects it. If the issue persists, verify your API credentials are correct and create an issue containing your logs.
 
 ### Sensors updating too slowly or rate limit errors
 

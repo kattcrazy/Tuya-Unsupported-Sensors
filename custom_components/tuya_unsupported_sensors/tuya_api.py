@@ -29,12 +29,17 @@ from .exceptions import (
 
 _LOGGER = logging.getLogger(__name__)
 
+DEFAULT_TOKEN_EXPIRE_SECONDS = 7200
+TOKEN_REFRESH_MARGIN_SECONDS = 300
+# Tuya: 1010 expired, 1011 invalid, 1012 bad status, 1400 invalid, 1002 missing token.
+TOKEN_INVALID_CODES = {1002, 1010, 1011, 1012, 1400}
+
 SUBSCRIPTION_ERROR_MARKERS = (
     "subscription to cloud development plan has expired",
     "cloud development plan has expired",
+    "cloud development plan expired",
     "no permissions",
     "subscription",
-    "expired",
 )
 
 DATACENTER_ERROR_MARKERS = (
@@ -80,6 +85,7 @@ class TuyaAPIClient:
         self._base_url = REGIONS[region]
         
         self._access_token: Optional[str] = None
+        self._token_obtained_at: Optional[datetime] = None
         self._token_expires_at: Optional[datetime] = None
         self._uid: Optional[str] = None
         
@@ -91,8 +97,46 @@ class TuyaAPIClient:
     def _clear_token(self) -> None:
         """Clear cached access token to force refresh on next request."""
         self._access_token = None
+        self._token_obtained_at = None
         self._token_expires_at = None
         _LOGGER.debug("Cleared cached access token")
+
+    def token_age_seconds(self) -> Optional[float]:
+        """Return cached token age in seconds, or None if unknown."""
+        if self._token_obtained_at is None:
+            return None
+        return (datetime.now() - self._token_obtained_at).total_seconds()
+
+    def token_age_hours(self) -> Optional[float]:
+        """Return cached token age in hours, or None if unknown."""
+        age_seconds = self.token_age_seconds()
+        if age_seconds is None:
+            return None
+        return age_seconds / 3600
+
+    @staticmethod
+    def _token_expire_seconds(result: Dict[str, Any]) -> int:
+        """Read Tuya token lifetime in seconds.
+
+        Official responses use expire_time. Older docs also mention expire.
+        expires_in is accepted only as a fallback.
+        """
+        raw = result.get("expire_time", result.get("expire", result.get("expires_in")))
+        try:
+            seconds = int(raw)
+        except (TypeError, ValueError):
+            return DEFAULT_TOKEN_EXPIRE_SECONDS
+        if seconds <= 0:
+            return DEFAULT_TOKEN_EXPIRE_SECONDS
+        return seconds
+
+    @staticmethod
+    def _error_code_int(error_code: Any) -> Optional[int]:
+        """Return error code as int when possible."""
+        try:
+            return int(error_code)
+        except (TypeError, ValueError):
+            return None
     
     def _is_token_invalid_error(self, json_result: Dict[str, Any]) -> bool:
         """Check if API response indicates token is invalid.
@@ -104,11 +148,42 @@ class TuyaAPIClient:
             True if token is invalid, False otherwise.
         """
         if "success" in json_result and not json_result.get("success"):
-            error_code = json_result.get("code")
-            error_msg = json_result.get("msg", "").lower()
-            # Check for token invalid error (code 1010 or message contains "token")
-            return error_code == 1010 or "token" in error_msg
+            error_code = self._error_code_int(json_result.get("code"))
+            error_msg = str(json_result.get("msg", "")).lower()
+            return error_code in TOKEN_INVALID_CODES or "token" in error_msg
         return False
+
+    def _token_is_near_expiry(self) -> bool:
+        """Return True if the cached token is inside the refresh margin."""
+        if self._token_expires_at is None:
+            return False
+        remaining = (self._token_expires_at - datetime.now()).total_seconds()
+        return remaining <= TOKEN_REFRESH_MARGIN_SECONDS
+
+    def _log_token_refresh(self, json_result: Dict[str, Any], context: str) -> None:
+        """Log a token refresh. Unexpected rejects stay at warning."""
+        error_code = json_result.get("code", "unknown")
+        error_msg = json_result.get("msg", "unknown")
+        age_hours = self.token_age_hours()
+        age_text = f"{age_hours:.2f}" if age_hours is not None else "unknown"
+        if self._token_is_near_expiry():
+            _LOGGER.debug(
+                "Tuya token rejected during %s (code %s: %s). "
+                "Token age: %s hours. Refreshing cached token.",
+                context,
+                error_code,
+                error_msg,
+                age_text,
+            )
+            return
+        _LOGGER.warning(
+            "Tuya token rejected unexpectedly during %s (code %s: %s). "
+            "Token age: %s hours. Clearing cached token and retrying.",
+            context,
+            error_code,
+            error_msg,
+            age_text,
+        )
 
     @staticmethod
     def _get_timestamp(now: Optional[datetime] = None) -> str:
@@ -202,7 +277,7 @@ class TuyaAPIClient:
         
         if self._access_token and self._token_expires_at:
             time_until_expiry = (self._token_expires_at - now).total_seconds()
-            if time_until_expiry > 300:
+            if time_until_expiry > TOKEN_REFRESH_MARGIN_SECONDS:
                 _LOGGER.debug("Using cached access token (expires in %d seconds)", time_until_expiry)
                 return self._access_token
         
@@ -240,21 +315,23 @@ class TuyaAPIClient:
             
             result = json_result["result"]
             access_token = result.get("access_token")
-            expires_in = result.get("expires_in", 7200)
+            expire_seconds = self._token_expire_seconds(result)
             uid = result.get("uid")
             
             if not access_token:
                 raise TuyaAuthError(f"Access token not found in response: {result}")
-            
+
+            obtained_at = datetime.now()
             self._access_token = access_token
-            self._token_expires_at = now + timedelta(seconds=expires_in)
+            self._token_obtained_at = obtained_at
+            self._token_expires_at = obtained_at + timedelta(seconds=expire_seconds)
             if uid:
                 self._uid = uid
                 _LOGGER.debug("UID obtained from token: %s", uid)
             
             _LOGGER.debug(
                 "Access token obtained, expires in %d seconds (will refresh when < 5 minutes remaining)",
-                expires_in,
+                expire_seconds,
             )
             
             return self._access_token
@@ -268,6 +345,16 @@ class TuyaAPIClient:
         """Classify a discovery error response into a typed exception."""
         normalized = (error_msg or "").lower()
         message = f"Tuya API error: {error_msg} (code: {error_code})"
+        error_code_int = TuyaAPIClient._error_code_int(error_code)
+
+        # Token errors first. Tuya 1010 is "token is expired", which must not
+        # be treated as a cloud-plan expiry.
+        if (
+            error_code_int in TOKEN_INVALID_CODES
+            or "token" in normalized
+            or "auth" in normalized
+        ):
+            return TuyaAuthError(message)
 
         # Explicit subscription/trial expiry signals from Tuya responses.
         if _is_subscription_error(normalized):
@@ -277,8 +364,6 @@ class TuyaAPIClient:
         if _is_datacenter_error(normalized):
             return TuyaDatacenterMismatchError(message)
 
-        if error_code == 1010 or "token" in normalized or "auth" in normalized:
-            return TuyaAuthError(message)
         return TuyaDiscoveryError(message)
 
     async def discover_devices(self) -> List[Dict[str, Any]]:
@@ -351,10 +436,11 @@ class TuyaAPIClient:
                 # Check for token invalid error and retry with fresh token
                 if self._is_token_invalid_error(json_result):
                     if retry_count < max_retries:
-                        _LOGGER.warning("Token invalid during device discovery, clearing cache and retrying with fresh token")
+                        self._log_token_refresh(json_result, "device discovery")
                         self._clear_token()
                         retry_count += 1
-                        last_id = None  # Reset pagination
+                        # Retry the failed page only. Restarting pagination would
+                        # append devices that were already collected.
                         continue
                     else:
                         error_msg = json_result.get("msg", "Unknown error")
@@ -466,31 +552,18 @@ class TuyaAPIClient:
                 # Check for token invalid error and retry with fresh token
                 if self._is_token_invalid_error(json_result):
                     if attempt == 0:
-                        # Calculate token age for detailed logging
-                        token_age_hours = None
-                        if self._token_expires_at:
-                            token_age = (datetime.now() - (self._token_expires_at - timedelta(seconds=7200))).total_seconds()
-                            token_age_hours = token_age / 3600
-                        
-                        _LOGGER.warning(
-                            "ERROR 1010 (Token Invalid) detected in API call. "
-                            "REASON: Tuya API access tokens expire after approximately 2 hours (7200 seconds). "
-                            "Current token age: %s hours. "
-                            "ACTION: Clearing cached token and requesting new token. "
-                            "This is normal behavior and will be handled automatically.",
-                            f"{token_age_hours:.2f}" if token_age_hours else "unknown"
-                        )
+                        self._log_token_refresh(json_result, "device property fetch")
                         self._clear_token()
                         continue
-                    else:
-                        error_msg = json_result.get("msg", "Unknown error")
-                        error_code = json_result.get("code", "unknown")
-                        _LOGGER.error(
-                            "ERROR 1010 (Token Invalid) persists after token refresh attempt. "
-                            "REASON: Token refresh may have failed or API credentials are invalid. "
-                            "Check your API client_id and client_secret in integration settings."
-                        )
-                        raise TuyaAuthError(f"Tuya API error after token refresh: {error_msg} (code: {error_code})")
+                    error_msg = json_result.get("msg", "Unknown error")
+                    error_code = json_result.get("code", "unknown")
+                    _LOGGER.error(
+                        "Tuya token still rejected after refresh (code %s: %s). "
+                        "Check your API client_id and client_secret in integration settings.",
+                        error_code,
+                        error_msg,
+                    )
+                    raise TuyaAuthError(f"Tuya API error after token refresh: {error_msg} (code: {error_code})")
                         
                 
                 # Check for other API errors
@@ -546,39 +619,56 @@ class TuyaAPIClient:
         """
         if not device_id:
             raise TuyaDataError("device_id cannot be empty")
-        
-        access_token = await self.get_access_token()
-        
-        url_path = MODEL_URL.format(device_id=device_id)
-        timestamp = self._get_timestamp()
-        string_to_sign = (
-            self._client_id + access_token + timestamp + "GET\n" + EMPTY_BODY + "\n" + "\n" + url_path
-        )
-        signed_string = self._get_sign(string_to_sign, self._client_secret)
-        
-        headers = {
-            "client_id": self._client_id,
-            "sign": signed_string,
-            "access_token": access_token,
-            "t": timestamp,
-            "mode": "cors",
-            "sign_method": "HMAC-SHA256",
-            "Content-Type": "application/json",
-        }
-        
-        url = self._base_url + url_path
-        _, response_text = await self._make_request(url, method="GET", headers=headers)
-        
-        try:
-            json_result = json.loads(response_text)
-            if "result" not in json_result:
-                raise TuyaDataError(f"Invalid API response: {json_result}")
-            
-            return json_result
-            
-        except json.JSONDecodeError as error:
-            _LOGGER.error("Failed to parse device model response: %s", error)
-            raise TuyaDataError(f"Invalid JSON response: {response_text}") from error
+
+        for attempt in range(2):
+            access_token = await self.get_access_token()
+
+            url_path = MODEL_URL.format(device_id=device_id)
+            timestamp = self._get_timestamp()
+            string_to_sign = (
+                self._client_id + access_token + timestamp + "GET\n" + EMPTY_BODY + "\n" + "\n" + url_path
+            )
+            signed_string = self._get_sign(string_to_sign, self._client_secret)
+
+            headers = {
+                "client_id": self._client_id,
+                "sign": signed_string,
+                "access_token": access_token,
+                "t": timestamp,
+                "mode": "cors",
+                "sign_method": "HMAC-SHA256",
+                "Content-Type": "application/json",
+            }
+
+            url = self._base_url + url_path
+            _, response_text = await self._make_request(url, method="GET", headers=headers)
+
+            try:
+                json_result = json.loads(response_text)
+                if self._is_token_invalid_error(json_result):
+                    if attempt == 0:
+                        self._log_token_refresh(json_result, "device model fetch")
+                        self._clear_token()
+                        continue
+                    error_msg = json_result.get("msg", "Unknown error")
+                    error_code = json_result.get("code", "unknown")
+                    raise TuyaAuthError(
+                        f"Tuya API error after token refresh: {error_msg} (code: {error_code})"
+                    )
+                if "success" in json_result and not json_result.get("success"):
+                    error_msg = json_result.get("msg", "Unknown error")
+                    error_code = json_result.get("code", "unknown")
+                    raise TuyaDataError(f"Tuya API error: {error_msg} (code: {error_code})")
+                if "result" not in json_result:
+                    raise TuyaDataError(f"Invalid API response: {json_result}")
+
+                return json_result
+
+            except json.JSONDecodeError as error:
+                _LOGGER.error("Failed to parse device model response: %s", error)
+                raise TuyaDataError(f"Invalid JSON response: {response_text}") from error
+
+        raise TuyaDataError("Failed to get device model after retry")
 
     def _extract_property_scales(self, model_response: Dict[str, Any]) -> Dict[str, int]:
         """Extract scale information for each property from the model response.
